@@ -45,10 +45,9 @@ warnings.filterwarnings("ignore", category=UserWarning, module="torch.*")
 
 _LOGGER = logging.getLogger(__name__)
 
-CACHE_SCHEMA_VERSION = "v5.0.2-cache-v2"
-
+CACHE_SCHEMA_VERSION = "v6.0.0-causal-rawlog-cache"
 DEFAULT_CACHE_DIR = (
-    r"E:\Neuroscience_Lab\Article reviews final codes and check\DBTR_AGF_Cache_fp16"
+    r"E:\Neuroscience_Lab\Article reviews final codes and check\DBTR_AGF_Cache_causal_fp16"
 )
 
 def _print_progress(prefix: str, current: int, total: int, t_start: float) -> None:
@@ -1102,6 +1101,58 @@ def enumerate_holdout_folds(
 
     return folds
 
+def fit_train_scaler(
+    store: MasterDataStore,
+    train_idx: np.ndarray,
+    *,
+    seed: int = SEED_DEFAULT,
+    max_samples: int = 2000,
+    p_low: float = 0.10,
+    p_high: float = 99.90,
+) -> Dict[str, np.ndarray]:
+    """
+    Computes per-band 0.1st-99.9th percentile scaling statistics
+    EXCLUSIVELY from fold.train_idx (zero validation or test leakage).
+    """
+    idx = np.asarray(train_idx, dtype=np.int64)
+    if idx.size == 0:
+        raise ValueError("fit_train_scaler: train_idx is empty.")
+    rng = np.random.default_rng(int(seed))
+    sub_idx = (
+        np.sort(rng.choice(idx, size=int(max_samples), replace=False))
+        if idx.size > int(max_samples) else np.sort(idx)
+    )
+    n_ch = int(store.n_channels)
+    n_steps = int(store.n_steps)
+    n_scales = int(store.t_dim) // n_ch
+    n_fb = int(store.f_dim) // n_ch
+    act = store.active_freq_idx
+
+    t_sub = np.asarray(store.time_mm[sub_idx], dtype=np.float32).reshape(
+        -1, n_steps, n_ch, n_scales
+    )
+    c_p = np.percentile(t_sub, [float(p_low), float(p_high)], axis=(0, 1, 2))
+    c_low = c_p[0].astype(np.float32)
+    c_denom = np.maximum(c_p[1] - c_p[0], 1e-8).astype(np.float32)
+    del t_sub, c_p
+
+    f_parts: List[np.ndarray] = []
+    for s in range(0, sub_idx.size, 512):
+        f_blk = np.asarray(store.freq_mm[sub_idx[s:s + 512]], dtype=np.float32)
+        f_parts.append(f_blk.reshape(-1, n_steps, n_ch, n_fb)[:, :, :, act])
+    f_sub = np.concatenate(f_parts, axis=0)
+    del f_parts
+    s_p = np.percentile(f_sub, [float(p_low), float(p_high)], axis=(0, 1, 2))
+    s_low = s_p[0].astype(np.float32)
+    s_denom = np.maximum(s_p[1] - s_p[0], 1e-8).astype(np.float32)
+    del f_sub, s_p
+
+    return {
+        "c_low": c_low, "c_denom": c_denom,
+        "s_low": s_low, "s_denom": s_denom,
+    }
+
+
 class DBTRDataset(Dataset):
     def __init__(
         self,
@@ -1111,9 +1162,9 @@ class DBTRDataset(Dataset):
         active_freq_idx: Optional[np.ndarray] = None,
         return_metadata: bool = True,
         use_active_freq_slice: bool = True,
+        scaler_stats: Optional[Dict[str, np.ndarray]] = None,
     ):
         super().__init__()
-
         if not isinstance(store, MasterDataStore):
             raise TypeError(
                 f"store must be a MasterDataStore, got {type(store).__name__}"
@@ -1122,17 +1173,15 @@ class DBTRDataset(Dataset):
             raise RuntimeError(
                 "store has been closed; re-open it before constructing a Dataset."
             )
-
         self.indices = np.asarray(indices, dtype=np.int64)
         if self.indices.ndim != 1:
             raise ValueError(
                 f"indices must be 1-D, got shape {self.indices.shape}."
             )
-
         self.store = store
         self.return_metadata = bool(return_metadata)
         self.use_active_freq_slice = bool(use_active_freq_slice)
-
+        self.scaler_stats = scaler_stats
         if not hasattr(store, "n_channels") or not hasattr(store, "freq_layout"):
             raise RuntimeError(
                 "MasterDataStore does not expose n_channels/freq_layout; "
@@ -1144,21 +1193,19 @@ class DBTRDataset(Dataset):
                 f"Unsupported freq layout '{store.freq_layout}'; "
                 f"this Dataset assumes channel-major per-timestep flattening."
             )
-
         self.n_steps = int(store.n_steps)
-        self.t_dim   = int(store.t_dim)
-        self.f_dim   = int(store.f_dim)
+        self.t_dim = int(store.t_dim)
+        self.f_dim = int(store.f_dim)
         if self.f_dim % self.n_channels != 0:
             raise ValueError(
                 f"f_dim={self.f_dim} is not divisible by "
                 f"n_channels={self.n_channels}; cache is inconsistent."
             )
         self.n_fb = self.f_dim // self.n_channels
-
+        self.n_cwt_scales = self.t_dim // self.n_channels
         if active_freq_idx is None:
             active_freq_idx = store.active_freq_idx
         self.active_freq_idx = np.asarray(active_freq_idx, dtype=np.int64)
-
         if self.use_active_freq_slice:
             if self.active_freq_idx.ndim != 1:
                 raise ValueError("active_freq_idx must be 1-D.")
@@ -1182,13 +1229,20 @@ class DBTRDataset(Dataset):
         else:
             self.n_fb_active = self.n_fb
             self.f_dim_out = self.f_dim
-
+        act_f = store.freqs_hz[self.active_freq_idx].astype(np.float32)
+        taper = np.ones_like(act_f, dtype=np.float32)
+        roll = (act_f > 95.0) & (act_f <= 100.0)
+        if np.any(roll):
+            taper[roll] = (
+                0.5 * (1.0 + np.cos(np.pi * (act_f[roll] - 95.0) / 5.0))
+            ).astype(np.float32)
+        self.active_taper = taper
         _LOGGER.debug(
             "DBTRDataset: n=%d | n_steps=%d | t_dim=%d | "
-            "freq_in=%d | freq_out=%d (%d active bins / %d) | slice=%s",
-            len(self.indices), self.n_steps, self.t_dim,
-            self.f_dim, self.f_dim_out,
-            self.n_fb_active, self.n_fb, self.use_active_freq_slice,
+            "freq_in=%d | freq_out=%d (%d active bins / %d) | slice=%s | train_scaled=%s",
+            len(self.indices), self.n_steps, self.t_dim, self.f_dim,
+            self.f_dim_out, self.n_fb_active, self.n_fb,
+            self.use_active_freq_slice, self.scaler_stats is not None,
         )
 
     def __len__(self) -> int:
@@ -1201,43 +1255,54 @@ class DBTRDataset(Dataset):
             raise IndexError(
                 f"index {i} out of range for dataset of size {len(self)}"
             )
-
         row = int(self.indices[i])
-
-        time_np = np.ascontiguousarray(
-            np.asarray(self.store.time_mm[row], dtype=np.float32)
-        )
-
+        time_raw = np.asarray(self.store.time_mm[row], dtype=np.float32)
+        if self.scaler_stats is not None:
+            t_3d = time_raw.reshape(
+                self.n_steps, self.n_channels, self.n_cwt_scales
+            )
+            t_3d = np.clip(
+                (t_3d - self.scaler_stats["c_low"]) / self.scaler_stats["c_denom"],
+                0.0, 1.0,
+            )
+            time_np = np.ascontiguousarray(
+                t_3d.reshape(self.n_steps, self.t_dim), dtype=np.float32
+            )
+        else:
+            time_np = np.ascontiguousarray(time_raw, dtype=np.float32)
         freq_flat = np.asarray(self.store.freq_mm[row], dtype=np.float32)
-
         if self.use_active_freq_slice:
             freq_3d = freq_flat.reshape(
                 self.n_steps, self.n_channels, self.n_fb
             )
             freq_sliced = freq_3d[:, :, self.active_freq_idx]
+            if self.scaler_stats is not None:
+                freq_sliced = (
+                    np.clip(
+                        (freq_sliced - self.scaler_stats["s_low"]) / self.scaler_stats["s_denom"],
+                        0.0, 1.0,
+                    ) * self.active_taper
+                )
             freq_np = np.ascontiguousarray(
-                freq_sliced.reshape(self.n_steps, self.f_dim_out)
+                freq_sliced.reshape(self.n_steps, self.f_dim_out), dtype=np.float32
             )
         else:
-            freq_np = freq_flat
-
+            freq_np = np.ascontiguousarray(freq_flat, dtype=np.float32)
         item: Dict[str, Any] = {
-            "time":  torch.from_numpy(time_np),
-            "freq":  torch.from_numpy(freq_np),
+            "time": torch.from_numpy(time_np),
+            "freq": torch.from_numpy(freq_np),
             "label": int(self.store.labels[row]),
         }
-
         if self.return_metadata:
             item.update({
-                "subject_id":  int(self.store.subject_ids[row]),
-                "block_id":    int(self.store.block_ids[row]),
+                "subject_id": int(self.store.subject_ids[row]),
+                "block_id": int(self.store.block_ids[row]),
                 "edf_file_id": int(self.store.edf_file_ids[row]),
-                "onset":       float(self.store.onsets[row]),
-                "dur":         float(self.store.durs[row]),
-                "win_dur":     float(self.store.win_durs[row]),
-                "index":       row,
+                "onset": float(self.store.onsets[row]),
+                "dur": float(self.store.durs[row]),
+                "win_dur": float(self.store.win_durs[row]),
+                "index": row,
             })
-
         return item
 
     def class_balance(self) -> Tuple[int, int]:
@@ -1332,6 +1397,23 @@ class LabelSmoothingCrossEntropy(nn.Module):
                     f"targets={tuple(targets.shape)}"
                 )
             target_probs = targets.to(log_probs.dtype)
+            if self.epsilon > 0.0 and c > 1:
+                if self.smoothing_mode == "uniform":
+                    target_probs = (
+                        target_probs * (1.0 - self.epsilon)
+                        + self.epsilon / float(c)
+                    )
+                elif self.smoothing_mode == "manuscript_binary":
+                    if c != 2:
+                        raise ValueError(
+                            f"smoothing_mode='manuscript_binary' is defined "
+                            f"only for binary classification (C=2), got C={c}. "
+                            f"Use smoothing_mode='uniform' for multi-class."
+                        )
+                    target_probs = (
+                        target_probs * (1.0 - 2.0 * self.epsilon)
+                        + self.epsilon
+                    )
 
         else:
             raise ValueError(
@@ -3535,7 +3617,7 @@ class DBTRAGF(nn.Module):
         dropout: float = 0.1,
         drop_path_rate: float = 0.1,
         fusion_mode: str = "agf",
-        classifier_hidden: Optional[int] = None,
+        classifier_hidden: Optional[int] = 128,
         pooling: str = "mean",
         n_classes: int = 2,
     ) -> None:
@@ -5175,7 +5257,7 @@ import torch
 from scipy import stats
 
 BIGMODEL_RESULT_DIR = (
-    r"E:\Neuroscience_Lab\Article reviews final codes and check\BigModelResult"
+    r"E:\Neuroscience_Lab\Article reviews final codes and check\BigModelResult_Causal"
 )
 
 def _json_default(obj: Any) -> Any:
@@ -5234,13 +5316,13 @@ def _forward_windows(
     amp_dtype: str = "bfloat16",
     num_workers: int = 0,
     device: Optional[str] = None,
+    scaler_stats: Optional[Dict[str, np.ndarray]] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     if split not in {"val", "test", "train"}:
         raise ValueError(
             f"_forward_windows: split must be 'val', 'test', or 'train', "
             f"got {split!r}"
         )
-
     indices_map = {
         "val": fold.val_idx,
         "test": fold.test_idx,
@@ -5251,7 +5333,6 @@ def _forward_windows(
         raise ValueError(
             f"_forward_windows: split '{split}' is empty (n=0)"
         )
-
     if device is None:
         device_obj = torch.device(
             "cuda" if torch.cuda.is_available() else "cpu"
@@ -5262,8 +5343,9 @@ def _forward_windows(
         torch.bfloat16 if amp_dtype == "bfloat16" else torch.float16
     )
     _use_amp = bool(use_amp and device_obj.type == "cuda")
-
-    ds = DBTRDataset(store, indices, return_metadata=False)
+    ds = DBTRDataset(
+        store, indices, return_metadata=False, scaler_stats=scaler_stats
+    )
     loader = DataLoader(
         ds,
         batch_size=int(batch_size),
@@ -5273,7 +5355,6 @@ def _forward_windows(
         pin_memory=bool(device_obj.type == "cuda"),
         worker_init_fn=seed_worker,
     )
-
     was_training = model.training
     model.eval()
     try:
@@ -5287,13 +5368,12 @@ def _forward_windows(
                 enabled=_use_amp,
             ):
                 logits = model(time_b, freq_b)["logits"]
-            logit_diff = logits[:, 1] - logits[:, 0]
-            all_logits.append(logit_diff.float().cpu().numpy())
+            logits_fp32 = logits.float()
+            logit_diff = logits_fp32[:, 1] - logits_fp32[:, 0]
+            all_logits.append(logit_diff.cpu().numpy())
     finally:
         model.train(was_training)
-
     logits_arr = np.concatenate(all_logits, axis=0).astype(np.float32)
-
     y_true = store.labels[indices].astype(np.int32)
     edf_ids = store.edf_file_ids[indices].astype(np.int32)
     onsets = store.onsets[indices].astype(np.float64)
@@ -5464,9 +5544,10 @@ def _build_result_from_probs(
                 "ValueError (%s); roc_auc will be None.", exc,
             )
 
+    decision_times_arr = onsets_arr + win_durs_arr
     alarms_by_edf = _compute_alarms_by_edf(
         probs=probs_f32,
-        onsets=onsets_arr,
+        onsets=decision_times_arr,
         edf_ids=edf_ids,
         threshold=float(threshold),
         refractory_sec=float(refractory_sec),
@@ -5696,11 +5777,12 @@ def evaluate_with_hmm(
     model_name: str = "dbtr_agf",
     hmm_transition_smooth: float = 1.0,
     hmm_var_floor: float = 1e-6,
+    scaler_stats: Optional[Dict[str, np.ndarray]] = None,
 ) -> Tuple[WindowEvalResult, WindowEvalResult, CausalHMMPostprocessor]:
     val_logits, val_labels, val_edf_ids, val_onsets = _forward_windows(
-        store, model, fold, split="val",
-        batch_size=batch_size, use_amp=use_amp, amp_dtype=amp_dtype,
-        num_workers=num_workers, device=device,
+        store, model, fold, split="val", batch_size=batch_size,
+        use_amp=use_amp, amp_dtype=amp_dtype, num_workers=num_workers,
+        device=device, scaler_stats=scaler_stats,
     )
     hmm = CausalHMMPostprocessor.fit(
         logits=val_logits,
@@ -5710,47 +5792,32 @@ def evaluate_with_hmm(
         transition_smooth=float(hmm_transition_smooth),
         var_floor=float(hmm_var_floor),
     )
-
     before = evaluate_windows(
-        store, model, fold, split="test",
-        batch_size=batch_size, use_amp=use_amp, amp_dtype=amp_dtype,
-        num_workers=num_workers, device=device,
-        threshold=threshold, refractory_sec=refractory_sec,
-        preictal_horizon_sec=preictal_horizon_sec,
-        alarm_mode=alarm_mode,
-        model_name=model_name,
+        store, model, fold, split="test", batch_size=batch_size,
+        use_amp=use_amp, amp_dtype=amp_dtype, num_workers=num_workers,
+        device=device, threshold=threshold, refractory_sec=refractory_sec,
+        preictal_horizon_sec=preictal_horizon_sec, alarm_mode=alarm_mode,
+        model_name=model_name, scaler_stats=scaler_stats,
     )
-
     hmm_out = apply_hmm_to_test_set(
-        hmm,
-        logits=before.logits,
-        onsets=before.onsets,
-        sequence_ids=before.edf_file_ids,
-        threshold=float(threshold),
-        refractory_sec=float(refractory_sec),
-        alarm_mode=str(alarm_mode),
+        hmm, logits=before.logits, onsets=before.onsets + before.win_durs,
+        sequence_ids=before.edf_file_ids, threshold=float(threshold),
+        refractory_sec=float(refractory_sec), alarm_mode=str(alarm_mode),
     )
     p_pre_test = np.asarray(hmm_out["p_pre_all"], dtype=np.float32)
-
     if p_pre_test.shape[0] != before.row_indices.shape[0]:
         raise RuntimeError(
             f"evaluate_with_hmm: HMM output length ({p_pre_test.shape[0]}) "
             f"does not match test row count ({before.row_indices.shape[0]}). "
             f"This indicates a bug in apply_hmm_to_test_set's ordering."
         )
-
     after = _build_result_from_probs(
-        store, fold, "test",
-        indices=before.row_indices,
-        probs=p_pre_test,
-        model_logits=before.logits,
-        threshold=float(threshold),
-        refractory_sec=float(refractory_sec),
+        store, fold, "test", indices=before.row_indices,
+        probs=p_pre_test, model_logits=before.logits,
+        threshold=float(threshold), refractory_sec=float(refractory_sec),
         preictal_horizon_sec=float(preictal_horizon_sec),
-        alarm_mode=str(alarm_mode),
-        model_name=f"{model_name}+hmm",
+        alarm_mode=str(alarm_mode), model_name=f"{model_name}+hmm",
     )
-
     return before, after, hmm
 
 def run_one_fold_pipeline(
@@ -5776,7 +5843,6 @@ def run_one_fold_pipeline(
         train_sids=[int(s) for s in fold.train_sids],
         test_sids=[int(s) for s in fold.test_sids],
     )
-
     model: Optional[nn.Module] = None
     try:
         train_out = train_one_fold(store, fold, cfg)
@@ -5789,12 +5855,13 @@ def run_one_fold_pipeline(
             "n_train": int(train_out["n_train"]),
             "n_val": int(train_out["n_val"]),
             "device": str(train_out["device"]),
+            "train_only_scaling": bool(train_out["scaler_stats"] is not None),
         }
-
         before, after, hmm = evaluate_with_hmm(
             store, model, fold,
             batch_size=eval_batch_size,
             use_amp=eval_use_amp,
+            amp_dtype=cfg.amp_dtype,
             num_workers=eval_num_workers,
             device=train_out["device"],
             threshold=threshold,
@@ -5804,22 +5871,23 @@ def run_one_fold_pipeline(
             model_name=model_name,
             hmm_transition_smooth=hmm_transition_smooth,
             hmm_var_floor=hmm_var_floor,
+            scaler_stats=train_out["scaler_stats"],
         )
         fr.before_hmm = before
         fr.after_hmm = after
         fr.hmm_info = hmm.info()
-
     except Exception as e:
         fr.error = f"{type(e).__name__}: {e}"
         _LOGGER.exception(
-            "[fold %d] pipeline failed: %s", fold.fold_id, e,
+            "[fold %d] pipeline failed: %s",
+            fold.fold_id, e,
         )
     finally:
         if model is not None:
             del model
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-        fr.duration_seconds = time.perf_counter() - t0
+    fr.duration_seconds = time.perf_counter() - t0
     return fr
 
 def _macro_mean_std_from_per_subject(
@@ -6268,7 +6336,7 @@ def _chb_study_build_fold(
             f"chb_study: no val windows for subject {train_sid}"
         )
     test_idx = store.get_indices_for([int(s) for s in test_sids])
-    store.assert_no_leakage(tr_idx, va_idx, "chb_study_tr_va")
+    _assert_no_block_overlap(store, tr_idx, va_idx, "chb_study_tr_va")
     store.assert_no_leakage(tr_idx, test_idx, "chb_study_tr_te")
     store.assert_no_leakage(va_idx, test_idx, "chb_study_va_te")
     return Fold(
@@ -7492,6 +7560,7 @@ def evaluate_windows(
     preictal_horizon_sec: float = 35.0 * 60.0,
     alarm_mode: str = "one_per_episode",
     model_name: str = "dbtr_agf",
+    scaler_stats: Optional[Dict[str, np.ndarray]] = None,
 ) -> WindowEvalResult:
     if split not in {"val", "test", "train"}:
         raise ValueError(
@@ -7506,7 +7575,6 @@ def evaluate_windows(
     indices = np.asarray(indices_map[split], dtype=np.int64)
     if indices.shape[0] == 0:
         raise ValueError(f"evaluate_windows: split '{split}' is empty (n=0)")
-
     if device is None:
         device_obj = torch.device(
             "cuda" if torch.cuda.is_available() else "cpu"
@@ -7517,8 +7585,9 @@ def evaluate_windows(
         torch.bfloat16 if amp_dtype == "bfloat16" else torch.float16
     )
     _use_amp = bool(use_amp and device_obj.type == "cuda")
-
-    ds = DBTRDataset(store, indices, return_metadata=False)
+    ds = DBTRDataset(
+        store, indices, return_metadata=False, scaler_stats=scaler_stats
+    )
     loader = DataLoader(
         ds,
         batch_size=int(batch_size),
@@ -7528,7 +7597,6 @@ def evaluate_windows(
         pin_memory=bool(device_obj.type == "cuda"),
         worker_init_fn=seed_worker,
     )
-
     was_training = model.training
     model.eval()
     try:
@@ -7550,10 +7618,8 @@ def evaluate_windows(
             all_probs_pos.append(probs_pos.cpu().numpy())
     finally:
         model.train(was_training)
-
     logits_arr = np.concatenate(all_logits_pos, axis=0).astype(np.float32)
     probs_arr = np.concatenate(all_probs_pos, axis=0).astype(np.float32)
-
     return _build_result_from_probs(
         store=store,
         fold=fold,
@@ -7666,29 +7732,55 @@ def build_model_from_config(
         pooling=str(cfg.pooling),
         n_classes=int(cfg.n_classes),
     )
-
 def train_one_fold(
     store: MasterDataStore,
     fold: Fold,
     cfg: TrainConfig,
 ) -> Dict[str, Any]:
     set_global_seed(int(fold.fold_seed), deterministic=bool(cfg.deterministic))
-
     if cfg.device is None:
         device_obj = torch.device(
             "cuda" if torch.cuda.is_available() else "cpu"
         )
     else:
         device_obj = torch.device(cfg.device)
-
     amp_dtype_obj = (
         torch.bfloat16 if cfg.amp_dtype == "bfloat16" else torch.float16
     )
     use_amp = bool(cfg.use_amp and device_obj.type == "cuda")
     use_scaler = bool(use_amp and amp_dtype_obj == torch.float16)
 
-    train_ds = DBTRDataset(store, fold.train_idx, return_metadata=False)
-    val_ds = DBTRDataset(store, fold.val_idx, return_metadata=False)
+    probe_idx = fold.train_idx[:min(16, len(fold.train_idx))]
+    probe_t = np.asarray(store.time_mm[probe_idx], dtype=np.float32)
+    probe_f = np.asarray(store.freq_mm[probe_idx], dtype=np.float32).reshape(
+        -1, int(store.n_steps), int(store.n_channels),
+        int(store.f_dim) // int(store.n_channels),
+    )[:, :, :, store.active_freq_idx]
+    needs_scaling = bool(
+        float(probe_t.min()) < -1e-4 or float(probe_t.max()) > 1.0 + 1e-4
+        or float(probe_f.min()) < -1e-4 or float(probe_f.max()) > 1.0 + 1e-4
+    )
+    scaler_stats: Optional[Dict[str, np.ndarray]] = (
+        fit_train_scaler(store, fold.train_idx, seed=int(fold.fold_seed))
+        if needs_scaling else None
+    )
+    _LOGGER.info(
+        "[fold %d] train-only percentile scaling: %s "
+        "(time=[%.4f, %.4f], freq_active=[%.4f, %.4f])",
+        fold.fold_id,
+        "ACTIVE" if scaler_stats is not None else "OFF",
+        float(probe_t.min()), float(probe_t.max()),
+        float(probe_f.min()), float(probe_f.max()),
+    )
+    del probe_t, probe_f
+
+    train_ds = DBTRDataset(
+        store, fold.train_idx, return_metadata=False, scaler_stats=scaler_stats
+    )
+    val_ds = DBTRDataset(
+        store, fold.val_idx, return_metadata=False, scaler_stats=scaler_stats
+    )
+
     if len(train_ds) == 0 or len(val_ds) == 0:
         raise ValueError(
             f"train_one_fold: empty split (n_train={len(train_ds)}, "
@@ -7697,7 +7789,6 @@ def train_one_fold(
 
     g_loader = torch.Generator()
     g_loader.manual_seed(int(fold.fold_seed))
-
     train_loader = DataLoader(
         train_ds,
         batch_size=int(cfg.batch_size),
@@ -7719,7 +7810,8 @@ def train_one_fold(
         batch_size=max(int(cfg.batch_size) * 2, 128),
         shuffle=False,
         collate_fn=_MixupCollateCallable(
-            use_mixup=False, n_classes=cfg.n_classes,
+            use_mixup=False,
+            n_classes=cfg.n_classes,
         ),
         num_workers=int(cfg.num_workers),
         pin_memory=bool(device_obj.type == "cuda"),
@@ -7733,13 +7825,11 @@ def train_one_fold(
         smoothing_mode=str(cfg.smoothing_mode),
     )
     val_loss_fn = LabelSmoothingCrossEntropy(epsilon=0.0, reduction="mean")
-
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=float(cfg.lr),
         weight_decay=float(cfg.weight_decay),
     )
-
     total_epochs = max(int(cfg.epochs), 1)
     warmup_ep = max(0, min(int(cfg.warmup_epochs), total_epochs - 1))
 
@@ -7757,9 +7847,9 @@ def train_one_fold(
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, _lr_lambda)
     scaler = torch.amp.GradScaler(
-        device=device_obj.type, enabled=use_scaler
+        device=device_obj.type,
+        enabled=use_scaler
     )
-
     best_val_loss = float("inf")
     best_val_acc = 0.0
     best_score = -float("inf")
@@ -7786,7 +7876,6 @@ def train_one_fold(
                 if batch["is_mixed"]
                 else hard_y
             )
-
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast(
                 device_type=device_obj.type,
@@ -7802,13 +7891,13 @@ def train_one_fold(
                     l2_weight=float(cfg.gate_l2_weight),
                 )
                 loss = ce_loss + aux_loss
-
             if use_scaler:
                 scaler.scale(loss).backward()
                 if cfg.grad_clip_norm > 0.0:
                     scaler.unscale_(optimizer)
                     torch.nn.utils.clip_grad_norm_(
-                        model.parameters(), float(cfg.grad_clip_norm)
+                        model.parameters(),
+                        float(cfg.grad_clip_norm)
                     )
                 scaler.step(optimizer)
                 scaler.update()
@@ -7816,26 +7905,25 @@ def train_one_fold(
                 loss.backward()
                 if cfg.grad_clip_norm > 0.0:
                     torch.nn.utils.clip_grad_norm_(
-                        model.parameters(), float(cfg.grad_clip_norm)
+                        model.parameters(),
+                        float(cfg.grad_clip_norm)
                     )
                 optimizer.step()
-
             bsz = int(hard_y.shape[0])
             tr_loss_sum += float(ce_loss.detach().item()) * bsz
             preds = logits.detach().argmax(dim=-1)
             tr_correct += int((preds == hard_y).sum().item())
             tr_total += bsz
-
             if out["gate"] is not None:
                 gate_mean_sum += float(out["gate"].detach().float().mean().item())
                 gate_batches += 1
-
         scheduler.step()
         current_lr = float(optimizer.param_groups[0]["lr"])
         train_loss = tr_loss_sum / max(tr_total, 1)
         train_acc = float(tr_correct) / max(tr_total, 1)
         gate_mean = (
-            gate_mean_sum / gate_batches if gate_batches > 0 else float("nan")
+            gate_mean_sum / gate_batches
+            if gate_batches > 0 else float("nan")
         )
 
         model.eval()
@@ -7858,11 +7946,9 @@ def train_one_fold(
                 va_loss_sum += float(v_loss.item()) * bsz
                 va_correct += int((logits.argmax(dim=-1) == hard_y).sum().item())
                 va_total += bsz
-
         val_loss = va_loss_sum / max(va_total, 1)
         val_acc = float(va_correct) / max(va_total, 1)
         val_score = val_acc - 0.05 * val_loss
-
         history.append({
             "epoch": int(epoch),
             "lr": current_lr,
@@ -7873,7 +7959,6 @@ def train_one_fold(
             "gate_mean": float(gate_mean),
             "elapsed_sec": float(time.perf_counter() - t_ep),
         })
-
         if val_score > best_score + 1e-5:
             best_score = val_score
             best_val_loss = float(val_loss)
@@ -7886,7 +7971,6 @@ def train_one_fold(
             epochs_no_improve = 0
         else:
             epochs_no_improve += 1
-
         if (
             epoch >= int(cfg.min_epochs)
             and epochs_no_improve >= int(cfg.early_stopping_patience)
@@ -7896,14 +7980,13 @@ def train_one_fold(
                 fold.fold_id, epoch, best_epoch, best_val_acc,
             )
             break
-
     if best_state is not None:
         model.load_state_dict(
             {k: v.to(device_obj) for k, v in best_state.items()}
         )
-
     return {
         "model": model,
+        "scaler_stats": scaler_stats,
         "history": history,
         "best_epoch": int(best_epoch),
         "best_val_loss": float(best_val_loss),
