@@ -22,7 +22,7 @@ except ImportError:
 
 BASE_DIR = r"G:\Python_codes\MIT_PRE_TRAIN\MIT_dataset\NEW_EX"
 SAVE_DIR = r"E:\Neuroscience_Lab\Article reviews final codes and check\result of preprocessing"
-H5_FILE = os.path.join(SAVE_DIR, "spectral_data_production_ready.h5")
+H5_FILE  = os.path.join(SAVE_DIR, "spectral_data_causal_rawlog.h5")
 
 KNOWN_MMAP_DIRS = [
     SAVE_DIR,
@@ -376,19 +376,18 @@ def count_windows_in_intervals(intervals, target_label, win_len, step_sec):
     return total
 
 
-def accumulate_interictal_stats(data, fs, intervals, sum_x, sum_x2, count_x):
-    n_samples = data.shape[1]
-    for s, e, lbl in intervals:
-        if lbl == "interictal":
-            i0 = max(0, int(round(s * fs)))
-            i1 = min(n_samples, int(round(e * fs)))
-            if i1 > i0:
-                seg = data[:, i0:i1].astype(np.float64)
-                sum_x += np.sum(seg, axis=1)
-                sum_x2 += np.sum(seg ** 2, axis=1)
-                count_x += (i1 - i0)
-    return sum_x, sum_x2, count_x
-
+def causal_running_zscore(raw_data, clip_val=15.0):
+    
+    x64    = raw_data.astype(np.float64, copy=False)
+    csum   = np.cumsum(x64,        axis=1)
+    csum2  = np.cumsum(x64 ** 2,   axis=1)
+    counts = np.arange(1, x64.shape[1] + 1, dtype=np.float64)[None, :]
+    mean_t = csum / counts
+    var_t  = np.maximum((csum2 / counts) - (mean_t ** 2), 1e-12)
+    z      = (x64 - mean_t) / (np.sqrt(var_t) + 1e-8)
+    out    = np.clip(z, -float(clip_val), float(clip_val)).astype(np.float32)
+    del x64, csum, csum2, counts, mean_t, var_t, z
+    return out
 
 def compute_balanced_stride(intervals, target_pre_count, win_len, logger_ref, sid):
     if target_pre_count <= 0:
@@ -522,19 +521,14 @@ def _verify_extracted_subject_metadata(sid, labels_arr, blocks_arr, win_durs_arr
 
 def _verify_normalized_chunks(cwt_2d, stft_2d, passband_mask, sid):
     if not np.all(np.isfinite(cwt_2d)) or not np.all(np.isfinite(stft_2d)):
-        raise RuntimeError(f"Subject {sid:02d} tensor audit failed: NaN or Inf in normalized features.")
-    if float(cwt_2d.min()) < -1e-6 or float(cwt_2d.max()) > 1.0 + 1e-6:
-        raise RuntimeError(f"Subject {sid:02d} CWT range audit failed: [{cwt_2d.min():.6f}, {cwt_2d.max():.6f}] outside [0, 1].")
-    if float(stft_2d.min()) < -1e-6 or float(stft_2d.max()) > 1.0 + 1e-6:
-        raise RuntimeError(f"Subject {sid:02d} STFT range audit failed: [{stft_2d.min():.6f}, {stft_2d.max():.6f}] outside [0, 1].")
-    cwt_win_std = cwt_2d.reshape(cwt_2d.shape[0], -1).std(axis=1)
+        raise RuntimeError(f"Subject {sid:02d} tensor audit failed: NaN or Inf in raw log10 features.")
+    cwt_win_std  = cwt_2d.reshape(cwt_2d.shape[0],   -1).std(axis=1)
     stft_win_std = stft_2d.reshape(stft_2d.shape[0], -1).std(axis=1)
     if np.any(cwt_win_std <= 1e-12) or np.any(stft_win_std <= 1e-12):
         raise RuntimeError(f"Subject {sid:02d} tensor audit failed: dead/flatline window (std == 0) detected.")
     stopband_mask = ~passband_mask
     if np.any(stopband_mask) and float(np.max(np.abs(stft_2d[:, stopband_mask, :]))) > 1e-7:
         raise RuntimeError(f"Subject {sid:02d} STFT stopband audit failed: non-zero energy outside [0.5, 100.0] Hz.")
-
 
 def apply_class_balance_blockaware(labels_arr, block_ids_arr, rng, logger_ref, sid):
     unique_labels = np.unique(labels_arr)
@@ -644,77 +638,37 @@ def compute_raw_log_cwt_batch(epochs_batch, fs, scales):
     return np.log10(pooled + 1e-10).astype(np.float32)
 
 
-def _compute_percentiles_from_subsample(raw_cwt_4d, raw_stft_4d, fs, rng, sid):
-    N = raw_cwt_4d.shape[0]
-    if N > NORM_SUBSAMPLE_MAX:
-        idx = rng.choice(N, NORM_SUBSAMPLE_MAX, replace=False)
-        cwt_s = raw_cwt_4d[idx]
-        stft_s = raw_stft_4d[idx]
-    else:
-        cwt_s = raw_cwt_4d
-        stft_s = raw_stft_4d
-
-    c_pcts = np.percentile(cwt_s, [NORM_PERCENTILE_LOW, NORM_PERCENTILE_HIGH], axis=(0, 1, 3), keepdims=True)
-    c_low, c_high = c_pcts[0].astype(np.float32), c_pcts[1].astype(np.float32)
-    del c_pcts
-    if cwt_s is not raw_cwt_4d:
-        del cwt_s
-
-    if np.any((c_high - c_low) <= 1e-12):
-        raise RuntimeError(f"Subject {sid:02d}: degenerate CWT scale percentile range detected.")
-
-    n_fft = (TARGET_STFT_FREQ_BINS - 1) * 2
-    freqs = scipy_rfftfreq(n_fft, d=1.0 / fs)
-    passband_mask, spectral_taper = build_stft_spectral_taper(freqs)
-    pass_idx = np.where(passband_mask)[0]
-
-    stft_pass_s = stft_s[:, :, pass_idx, :]
-    s_pcts = np.percentile(stft_pass_s, [NORM_PERCENTILE_LOW, NORM_PERCENTILE_HIGH], axis=(0, 1, 3), keepdims=True)
-    s_low, s_high = s_pcts[0].astype(np.float32), s_pcts[1].astype(np.float32)
-    del stft_pass_s, s_pcts
-    if stft_s is not raw_stft_4d:
-        del stft_s
-
-    if np.any((s_high - s_low) <= 1e-12):
-        raise RuntimeError(f"Subject {sid:02d}: degenerate STFT passband percentile range detected.")
-
-    return c_low, c_high, s_low, s_high, passband_mask, spectral_taper, pass_idx
-
 
 def _normalize_and_write_chunked(hf, cur_row, raw_cwt_4d, raw_stft_4d, fs, logger_ref, sid):
     N = raw_cwt_4d.shape[0]
-    rng = np.random.default_rng(SEED)
-    c_low, c_high, s_low, s_high, passband_mask, spectral_taper, pass_idx = _compute_percentiles_from_subsample(
-        raw_cwt_4d, raw_stft_4d, fs, rng, sid
-    )
-    c_denom = np.maximum(c_high - c_low, 1e-8)
-    s_denom = np.maximum(s_high - s_low, 1e-8)
+    n_fft = (TARGET_STFT_FREQ_BINS - 1) * 2
+    freqs = scipy_rfftfreq(n_fft, d=1.0 / fs)
+    passband_mask, _ = build_stft_spectral_taper(freqs)
 
     for start in range(0, N, H5_WRITE_CHUNK):
         end = min(start + H5_WRITE_CHUNK, N)
         B = end - start
 
         cwt_chunk = raw_cwt_4d[start:end]
-        cwt_norm = np.clip((cwt_chunk - c_low) / c_denom, 0.0, 1.0).astype(np.float32)
-        cwt_out = cwt_norm.transpose(0, 3, 1, 2).reshape(B, FIXED_N_TIME, N_CHANNELS * N_CWT_SCALES)
-        del cwt_chunk, cwt_norm
+        cwt_out = cwt_chunk.transpose(0, 3, 1, 2).reshape(
+            B, FIXED_N_TIME, N_CHANNELS * N_CWT_SCALES
+        ).astype(np.float32)
+        del cwt_chunk
 
         stft_chunk = raw_stft_4d[start:end]
-        stft_pass_norm = np.clip((stft_chunk[:, :, pass_idx, :] - s_low) / s_denom, 0.0, 1.0).astype(np.float32)
-        stft_pass_norm *= spectral_taper[None, None, pass_idx, None]
         stft_full = np.zeros((B, N_CHANNELS, TARGET_STFT_FREQ_BINS, FIXED_N_TIME), dtype=np.float32)
-        stft_full[:, :, passband_mask, :] = stft_pass_norm
-        stft_out = stft_full.transpose(0, 2, 1, 3).reshape(B, TARGET_STFT_FREQ_BINS, N_CHANNELS * FIXED_N_TIME)
-        del stft_chunk, stft_pass_norm, stft_full
+        stft_full[:, :, passband_mask, :] = stft_chunk[:, :, passband_mask, :]
+        stft_out = stft_full.transpose(0, 2, 1, 3).reshape(
+            B, TARGET_STFT_FREQ_BINS, N_CHANNELS * FIXED_N_TIME
+        )
+        del stft_chunk, stft_full
 
         _verify_normalized_chunks(cwt_out, stft_out, passband_mask, sid)
         hf["time_matrix"][cur_row + start:cur_row + end] = cwt_out
         hf["freq_matrix"][cur_row + start:cur_row + end] = stft_out
         del cwt_out, stft_out
-
     hf.flush()
-    logger_ref.info(f"    [In-RAM Write] {N:,} normalized rows verified and committed to HDF5.")
-
+    logger_ref.info(f"  [In-RAM Write] {N:,} causal raw-log10 rows verified and committed to HDF5.")
 
 def _create_h5_datasets(hf):
     hf.create_dataset(
@@ -789,10 +743,11 @@ def _ensure_buffer_capacity(cwt_buf, stft_buf, required_rows, logger_ref):
     return new_cwt, new_stft
 
 
-def _accumulate_features_from_edfs(valid_edf_records, subj_mean, subj_std, subj_inter_stride, initial_block_id, initial_edf_fid, write_callback, logger_ref):
+def _accumulate_features_from_edfs(valid_edf_records, subj_mean, subj_std, subj_inter_stride,
+                                    initial_block_id, initial_edf_fid, write_callback, logger_ref):
     all_labels, all_blocks, all_win_durs, all_step_durs, all_onsets, all_fids = [], [], [], [], [], []
     cur_block_id = int(initial_block_id)
-    cur_edf_fid = int(initial_edf_fid)
+    cur_edf_fid  = int(initial_edf_fid)
     scales = get_cwt_scales(Nominal_FS)
     write_ptr = 0
 
@@ -801,18 +756,12 @@ def _accumulate_features_from_edfs(valid_edf_records, subj_mean, subj_std, subj_
             raw = mne.io.read_raw_edf(edf_path, preload=True, verbose='ERROR')
             raw.pick_channels(picks, ordered=True)
             raw.notch_filter(
-                freqs=NOTCH_FREQS,
-                notch_widths=NOTCH_WIDTH,
-                method='fir',
-                filter_length='auto',
-                n_jobs=MNE_FILTER_JOBS,
-                verbose='ERROR',
+                freqs=NOTCH_FREQS, notch_widths=NOTCH_WIDTH, method='fir',
+                phase='minimum', filter_length='auto', n_jobs=MNE_FILTER_JOBS, verbose='ERROR',
             )
             raw.filter(
-                l_freq=BANDPASS_LOW,
-                h_freq=BANDPASS_HIGH,
-                n_jobs=MNE_FILTER_JOBS,
-                verbose='ERROR',
+                l_freq=BANDPASS_LOW, h_freq=BANDPASS_HIGH, method='fir',
+                phase='minimum', n_jobs=MNE_FILTER_JOBS, verbose='ERROR',
             )
             fs = float(raw.info['sfreq'])
             n_times_actual = int(raw.n_times)
@@ -824,16 +773,13 @@ def _accumulate_features_from_edfs(valid_edf_records, subj_mean, subj_std, subj_
                 )
                 logger_ref.error(f"  [EDF Integrity Error] {err_msg}")
                 raise RuntimeError(err_msg)
-
             raw_data = raw.get_data().astype(np.float32)
             del raw
-
             if not np.all(np.isfinite(raw_data)):
                 del raw_data
                 err_msg = f"Non-finite (NaN/Inf) raw signal values detected in {edf_file}."
                 logger_ref.error(f"  [Signal Error] {err_msg}")
                 raise RuntimeError(err_msg)
-
             ch_stds = raw_data.std(axis=1)
             if np.any(ch_stds <= 1e-12):
                 dead_chs = [SELECTED_CHANNELS[idx] for idx, val in enumerate(ch_stds) if val <= 1e-12]
@@ -841,31 +787,21 @@ def _accumulate_features_from_edfs(valid_edf_records, subj_mean, subj_std, subj_
                 err_msg = f"Dead/flatline channel(s) detected in {edf_file}: {dead_chs}"
                 logger_ref.error(f"  [Channel Signal Error] {err_msg}")
                 raise RuntimeError(err_msg)
-
-            if subj_mean is not None and subj_std is not None:
-                data = np.clip((raw_data - subj_mean) / (subj_std + 1e-8), -15.0, 15.0).astype(np.float32)
-            else:
-                m_f = raw_data.mean(axis=1, keepdims=True)
-                s_f = raw_data.std(axis=1, keepdims=True) + 1e-8
-                data = np.clip((raw_data - m_f) / s_f, -15.0, 15.0).astype(np.float32)
+            data = causal_running_zscore(raw_data, clip_val=15.0)
             del raw_data
-
             segs, lbls, blks, ons, w_durs, s_durs, cur_block_id = extract_chronological_windows_from_edf(
                 data, fs, intervals, WINDOW_SEC, PRE_STEP_SEC, WINDOW_SEC, subj_inter_stride, cur_block_id
             )
             del data
-
             if not segs:
                 cur_edf_fid += 1
                 continue
-
             arr_3d = np.stack(segs, axis=0)
             del segs
-
             for start_idx in range(0, len(arr_3d), CHUNK_BATCH_SIZE):
                 chunk = arr_3d[start_idx:start_idx + CHUNK_BATCH_SIZE]
                 b_len = len(chunk)
-                cwt_b = compute_raw_log_cwt_batch(chunk, fs, scales)
+                cwt_b  = compute_raw_log_cwt_batch(chunk, fs, scales)
                 stft_b = compute_raw_log_stft_batch(chunk, fs)
                 if not np.all(np.isfinite(cwt_b)) or not np.all(np.isfinite(stft_b)):
                     del cwt_b, stft_b, arr_3d
@@ -874,7 +810,6 @@ def _accumulate_features_from_edfs(valid_edf_records, subj_mean, subj_std, subj_
                 write_ptr += b_len
                 del cwt_b, stft_b
             del arr_3d
-
             all_labels.extend(lbls)
             all_blocks.extend(blks)
             all_win_durs.extend(w_durs)
@@ -882,15 +817,12 @@ def _accumulate_features_from_edfs(valid_edf_records, subj_mean, subj_std, subj_
             all_onsets.extend(ons)
             all_fids.extend([cur_edf_fid] * len(lbls))
             cur_edf_fid += 1
-
         except MemoryError:
             raise
         except Exception as e:
             logger_ref.error(f"  [EDF Processing Error] {edf_file}: {type(e).__name__}: {e}")
             raise
-
     return all_labels, all_blocks, all_win_durs, all_step_durs, all_onsets, all_fids, cur_block_id, cur_edf_fid, write_ptr
-
 
 def _finalize_write(hf, sid, labels_arr, all_blocks_arr, all_win_durs_arr, all_step_durs_arr, all_onsets_arr, all_fids_arr, write_callback, logger_ref):
     _verify_extracted_subject_metadata(
@@ -1005,124 +937,81 @@ def _process_in_ram(sid, valid_edf_records, subj_mean, subj_std, subj_inter_stri
     return None, cur_block_id, cur_edf_fid, float(subj_inter_stride)
 
 
-def _process_disk_streaming(sid, valid_edf_records, subj_mean, subj_std, subj_inter_stride, global_block_id, global_edf_fid, hf, logger_ref, total_pre, planned_inter):
+def _process_disk_streaming(sid, valid_edf_records, subj_mean, subj_std, subj_inter_stride,
+                            global_block_id, global_edf_fid, hf, logger_ref, total_pre, planned_inter):
     n_planned = total_pre + planned_inter
     if n_planned == 0:
         raise RuntimeError(f"Subject {sid:02d} has 0 planned windows.")
-
     temp_h5_path = os.path.join(SAVE_DIR, f"temp_feat_{sid:02d}.h5")
     if os.path.exists(temp_h5_path):
-        try:
-            os.remove(temp_h5_path)
-        except Exception:
-            pass
-
+        try: os.remove(temp_h5_path)
+        except Exception: pass
     logger_ref.info(f"  [Disk Streaming] Initializing scratch HDF5: {temp_h5_path}")
     cur_block_id = int(global_block_id)
-    cur_edf_fid = int(global_edf_fid)
-
+    cur_edf_fid  = int(global_edf_fid)
     try:
         with h5py.File(temp_h5_path, 'w') as temp_hf:
             temp_hf.create_dataset(
-                "raw_cwt",
-                shape=(0, N_CHANNELS, N_CWT_SCALES, FIXED_N_TIME),
+                "raw_cwt", shape=(0, N_CHANNELS, N_CWT_SCALES, FIXED_N_TIME),
                 maxshape=(None, N_CHANNELS, N_CWT_SCALES, FIXED_N_TIME),
-                dtype='float32',
-                chunks=(H5_WRITE_CHUNK, N_CHANNELS, N_CWT_SCALES, FIXED_N_TIME),
+                dtype='float32', chunks=(H5_WRITE_CHUNK, N_CHANNELS, N_CWT_SCALES, FIXED_N_TIME),
             )
             temp_hf.create_dataset(
-                "raw_stft",
-                shape=(0, N_CHANNELS, TARGET_STFT_FREQ_BINS, FIXED_N_TIME),
+                "raw_stft", shape=(0, N_CHANNELS, TARGET_STFT_FREQ_BINS, FIXED_N_TIME),
                 maxshape=(None, N_CHANNELS, TARGET_STFT_FREQ_BINS, FIXED_N_TIME),
-                dtype='float32',
-                chunks=(16, N_CHANNELS, TARGET_STFT_FREQ_BINS, FIXED_N_TIME),
+                dtype='float32', chunks=(16, N_CHANNELS, TARGET_STFT_FREQ_BINS, FIXED_N_TIME),
             )
-
             def temp_write_cb(ptr, b_len, cwt_b, stft_b):
                 temp_hf["raw_cwt"].resize(ptr + b_len, axis=0)
                 temp_hf["raw_stft"].resize(ptr + b_len, axis=0)
-                temp_hf["raw_cwt"][ptr:ptr + b_len] = cwt_b
+                temp_hf["raw_cwt"][ptr:ptr + b_len]  = cwt_b
                 temp_hf["raw_stft"][ptr:ptr + b_len] = stft_b
-
             (all_labels, all_blocks, all_win_durs, all_step_durs, all_onsets, all_fids,
              cur_block_id, cur_edf_fid, write_ptr) = _accumulate_features_from_edfs(
                 valid_edf_records, subj_mean, subj_std, subj_inter_stride,
                 global_block_id, global_edf_fid, temp_write_cb, logger_ref
             )
-
             if write_ptr == 0 or not all_labels or len(all_labels) != write_ptr:
                 err_msg = f"Subject {sid:02d} disk-streaming extraction mismatch: write_ptr={write_ptr}, labels={len(all_labels)}"
                 logger_ref.error(f"  [Extraction Error] {err_msg}")
                 raise RuntimeError(err_msg)
-
-            labels_arr = np.asarray(all_labels, dtype='int64')
-            all_blocks_arr = np.asarray(all_blocks, dtype='int32')
-            all_win_durs_arr = np.asarray(all_win_durs, dtype='float32')
-            all_step_durs_arr = np.asarray(all_step_durs, dtype='float32')
-            all_onsets_arr = np.asarray(all_onsets, dtype='float32')
-            all_fids_arr = np.asarray(all_fids, dtype='int32')
-
+            labels_arr        = np.asarray(all_labels,     dtype='int64')
+            all_blocks_arr    = np.asarray(all_blocks,     dtype='int32')
+            all_win_durs_arr  = np.asarray(all_win_durs,   dtype='float32')
+            all_step_durs_arr = np.asarray(all_step_durs,  dtype='float32')
+            all_onsets_arr    = np.asarray(all_onsets,     dtype='float32')
+            all_fids_arr      = np.asarray(all_fids,       dtype='int32')
             rng = np.random.default_rng(SEED + sid)
             keep_mask = apply_class_balance_blockaware(labels_arr, all_blocks_arr, rng, logger_ref, sid)
-
-            labels_arr = labels_arr[keep_mask]
-            all_blocks_arr = all_blocks_arr[keep_mask]
-            all_win_durs_arr = all_win_durs_arr[keep_mask]
+            labels_arr        = labels_arr[keep_mask]
+            all_blocks_arr    = all_blocks_arr[keep_mask]
+            all_win_durs_arr  = all_win_durs_arr[keep_mask]
             all_step_durs_arr = all_step_durs_arr[keep_mask]
-            all_onsets_arr = all_onsets_arr[keep_mask]
-            all_fids_arr = all_fids_arr[keep_mask]
+            all_onsets_arr    = all_onsets_arr[keep_mask]
+            all_fids_arr      = all_fids_arr[keep_mask]
             n_total = len(labels_arr)
-
-            valid_idx = np.where(keep_mask)[0]
-            sample_idx = rng.choice(valid_idx, min(len(valid_idx), NORM_SUBSAMPLE_MAX), replace=False)
-            sample_idx.sort()
-
-            cwt_s = temp_hf['raw_cwt'][sample_idx]
-            c_pcts = np.percentile(cwt_s, [NORM_PERCENTILE_LOW, NORM_PERCENTILE_HIGH], axis=(0, 1, 3), keepdims=True, overwrite_input=True)
-            c_low, c_high = c_pcts[0].astype(np.float32), c_pcts[1].astype(np.float32)
-            del cwt_s, c_pcts
-
-            if np.any((c_high - c_low) <= 1e-12):
-                raise RuntimeError(f"Subject {sid:02d}: degenerate CWT scale percentile range in disk-streaming.")
-
             n_fft = (TARGET_STFT_FREQ_BINS - 1) * 2
             freqs = scipy_rfftfreq(n_fft, d=1.0 / Nominal_FS)
-            passband_mask, spectral_taper = build_stft_spectral_taper(freqs)
-            pass_idx = np.where(passband_mask)[0]
-
-            stft_s_pass = temp_hf['raw_stft'][sample_idx][:, :, pass_idx, :]
-            s_pcts = np.percentile(stft_s_pass, [NORM_PERCENTILE_LOW, NORM_PERCENTILE_HIGH], axis=(0, 1, 3), keepdims=True, overwrite_input=True)
-            s_low, s_high = s_pcts[0].astype(np.float32), s_pcts[1].astype(np.float32)
-            del stft_s_pass, s_pcts
-
-            if np.any((s_high - s_low) <= 1e-12):
-                raise RuntimeError(f"Subject {sid:02d}: degenerate STFT passband percentile range in disk-streaming.")
-
-            c_denom = np.maximum(c_high - c_low, 1e-8)
-            s_denom = np.maximum(s_high - s_low, 1e-8)
-
+            passband_mask, _ = build_stft_spectral_taper(freqs)
             def final_cb(hf_main, cur_row, n_write):
                 write_offset = 0
                 for chunk_start in range(0, write_ptr, H5_WRITE_CHUNK):
                     chunk_end = min(chunk_start + H5_WRITE_CHUNK, write_ptr)
                     mask_chunk = keep_mask[chunk_start:chunk_end]
-                    if not np.any(mask_chunk):
-                        continue
+                    if not np.any(mask_chunk): continue
                     B = int(mask_chunk.sum())
-
                     cwt_chunk = temp_hf['raw_cwt'][chunk_start:chunk_end][mask_chunk]
-                    cwt_norm = np.clip((cwt_chunk - c_low) / c_denom, 0.0, 1.0).astype(np.float32)
-                    cwt_out = cwt_norm.transpose(0, 3, 1, 2).reshape(B, FIXED_N_TIME, N_CHANNELS * N_CWT_SCALES)
-                    del cwt_chunk, cwt_norm
-
+                    cwt_out = cwt_chunk.transpose(0, 3, 1, 2).reshape(
+                        B, FIXED_N_TIME, N_CHANNELS * N_CWT_SCALES
+                    ).astype(np.float32)
+                    del cwt_chunk
                     stft_chunk = temp_hf['raw_stft'][chunk_start:chunk_end][mask_chunk]
-                    stft_pass_norm = np.clip((stft_chunk[:, :, pass_idx, :] - s_low) / s_denom, 0.0, 1.0).astype(np.float32)
-                    stft_pass_norm *= spectral_taper[None, None, pass_idx, None]
                     stft_full = np.zeros((B, N_CHANNELS, TARGET_STFT_FREQ_BINS, FIXED_N_TIME), dtype=np.float32)
-                    stft_full[:, :, passband_mask, :] = stft_pass_norm
-                    stft_out = stft_full.transpose(0, 2, 1, 3).reshape(B, TARGET_STFT_FREQ_BINS, N_CHANNELS * FIXED_N_TIME)
-                    del stft_chunk, stft_pass_norm, stft_full
-
+                    stft_full[:, :, passband_mask, :] = stft_chunk[:, :, passband_mask, :]
+                    stft_out = stft_full.transpose(0, 2, 1, 3).reshape(
+                        B, TARGET_STFT_FREQ_BINS, N_CHANNELS * FIXED_N_TIME
+                    )
+                    del stft_chunk, stft_full
                     _verify_normalized_chunks(cwt_out, stft_out, passband_mask, sid)
                     hf_main["time_matrix"][cur_row + write_offset:cur_row + write_offset + B] = cwt_out
                     hf_main["freq_matrix"][cur_row + write_offset:cur_row + write_offset + B] = stft_out
@@ -1130,22 +1019,17 @@ def _process_disk_streaming(sid, valid_edf_records, subj_mean, subj_std, subj_in
                     write_offset += B
                 if write_offset != n_write:
                     raise RuntimeError(f"Subject {sid:02d} disk-streaming write count mismatch: {write_offset} != {n_write}")
-                logger_ref.info(f"    [Disk Streaming Write] {n_total:,} normalized rows verified and committed to HDF5.")
-
+                logger_ref.info(f"  [Disk Streaming Write] {n_total:,} causal raw-log10 rows verified and committed to HDF5.")
             _finalize_write(
-                hf, sid, labels_arr, all_blocks_arr, all_win_durs_arr,
-                all_step_durs_arr, all_onsets_arr, all_fids_arr, final_cb, logger_ref
+                hf, sid, labels_arr, all_blocks_arr, all_win_durs_arr, all_step_durs_arr,
+                all_onsets_arr, all_fids_arr, final_cb, logger_ref
             )
     finally:
         if os.path.exists(temp_h5_path):
-            try:
-                os.remove(temp_h5_path)
-            except Exception:
-                pass
+            try: os.remove(temp_h5_path)
+            except Exception: pass
         gc.collect()
-
     return None, cur_block_id, cur_edf_fid, float(subj_inter_stride)
-
 
 def process_single_patient(patient_dir, sid, global_block_id, global_edf_fid, hf, logger_ref):
     summary_path = find_summary_file(patient_dir)
@@ -1153,7 +1037,6 @@ def process_single_patient(patient_dir, sid, global_block_id, global_edf_fid, hf
         err_msg = f"No summary file found in {patient_dir} for Subject {sid:02d}."
         logger_ref.error(err_msg)
         raise RuntimeError(err_msg)
-
     logger_ref.info(f"  [Summary] Reading {os.path.basename(summary_path)}")
     seizure_dict = parse_summary_file(summary_path, logger_ref)
     edf_files = sorted([f for f in os.listdir(patient_dir) if f.endswith('.edf') and not f.endswith('.seizures')])
@@ -1161,19 +1044,13 @@ def process_single_patient(patient_dir, sid, global_block_id, global_edf_fid, hf
         err_msg = f"No EDF files found in {patient_dir} for Subject {sid:02d}."
         logger_ref.error(err_msg)
         raise RuntimeError(err_msg)
-
     edf_set = set(edf_files)
     missing_seizure_edfs = [fn for fn, sz_list in seizure_dict.items() if sz_list and fn not in edf_set]
     if missing_seizure_edfs:
         err_msg = f"Subject {sid:02d} summary lists seizures in missing EDF file(s): {missing_seizure_edfs}"
         logger_ref.error(f"  [Missing EDF Error] {err_msg}")
         raise RuntimeError(err_msg)
-
     valid_edf_records, total_pre, total_inter_sec = [], 0, 0.0
-    sum_x = np.zeros(N_CHANNELS, dtype=np.float64)
-    sum_x2 = np.zeros(N_CHANNELS, dtype=np.float64)
-    count_x = 0
-
     for edf_file in edf_files:
         edf_path = os.path.join(patient_dir, edf_file)
         try:
@@ -1182,73 +1059,34 @@ def process_single_patient(patient_dir, sid, global_block_id, global_edf_fid, hf
             err_msg = f"Corrupted EDF header in {edf_file}: {ex}"
             logger_ref.error(f"  [Header Error] {err_msg}")
             raise RuntimeError(err_msg) from ex
-
         picks = match_18_channels_strict(raw_hdr.ch_names, SELECTED_CHANNELS, edf_file, logger_ref)
-        if not picks:
-            continue
-
+        if not picks: continue
         sfreq_hdr = float(raw_hdr.info['sfreq'])
         if abs(sfreq_hdr - Nominal_FS) > FS_TOLERANCE_HZ:
             err_msg = f"Sampling rate mismatch in {edf_file}: {sfreq_hdr} Hz (expected {Nominal_FS} Hz)"
             logger_ref.error(f"  [Sampling Rate Error] {err_msg}")
             raise RuntimeError(err_msg)
-
         n_times_hdr = int(raw_hdr.n_times)
-        total_sec = float(n_times_hdr) / sfreq_hdr
+        total_sec   = float(n_times_hdr) / sfreq_hdr
         if total_sec < WINDOW_SEC:
             err_msg = f"EDF file {edf_file} is shorter ({total_sec:.2f}s) than 5.0s window."
             logger_ref.error(f"  [Duration Error] {err_msg}")
             raise RuntimeError(err_msg)
-
         intervals = build_clinical_intervals(seizure_dict.get(edf_file, []), total_sec)
-        n_pre_file = count_windows_in_intervals(intervals, "preictal", WINDOW_SEC, PRE_STEP_SEC)
+        n_pre_file     = count_windows_in_intervals(intervals, "preictal", WINDOW_SEC, PRE_STEP_SEC)
         inter_sec_file = sum(e - s for s, e, lbl in intervals if lbl == "interictal" and (e - s) >= WINDOW_SEC)
-        total_pre += n_pre_file
+        total_pre       += n_pre_file
         total_inter_sec += inter_sec_file
         valid_edf_records.append((edf_file, edf_path, picks, intervals, sfreq_hdr, n_times_hdr))
-
-        if inter_sec_file >= 300.0 and count_x < MAX_STAT_ACCUMULATION_SAMPLES:
-            try:
-                raw_cal = mne.io.read_raw_edf(edf_path, preload=True, verbose='ERROR')
-                raw_cal.pick_channels(picks, ordered=True)
-                raw_cal.notch_filter(
-                    freqs=NOTCH_FREQS,
-                    notch_widths=NOTCH_WIDTH,
-                    method='fir',
-                    filter_length='auto',
-                    n_jobs=MNE_FILTER_JOBS,
-                    verbose='ERROR',
-                )
-                raw_cal.filter(
-                    l_freq=BANDPASS_LOW,
-                    h_freq=BANDPASS_HIGH,
-                    n_jobs=MNE_FILTER_JOBS,
-                    verbose='ERROR',
-                )
-                sum_x, sum_x2, count_x = accumulate_interictal_stats(
-                    raw_cal.get_data(), sfreq_hdr, intervals, sum_x, sum_x2, count_x
-                )
-                del raw_cal
-            except Exception as ex:
-                logger_ref.error(f"  [Pass 1 Baseline Error] {edf_file}: {ex}")
-                raise RuntimeError(f"Failed baseline calibration on {edf_file}: {ex}") from ex
-
     if len(valid_edf_records) != len(edf_files):
         raise RuntimeError(
             f"Subject {sid:02d}: only {len(valid_edf_records)}/{len(edf_files)} EDF files passed validation."
         )
-
-    if count_x >= MIN_STAT_SAMPLES:
-        subj_mean = (sum_x / count_x).reshape(N_CHANNELS, 1).astype(np.float32)
-        subj_std = np.sqrt(np.maximum((sum_x2 / count_x) - (sum_x / count_x) ** 2, 1e-12)).reshape(N_CHANNELS, 1).astype(np.float32)
-    else:
-        subj_mean, subj_std = None, None
-
+    subj_mean, subj_std = None, None
     all_intervals = []
     for _, _, _, iv, _, _ in valid_edf_records:
         all_intervals.extend(iv)
     subj_inter_stride, planned_inter, _ = compute_balanced_stride(all_intervals, total_pre, WINDOW_SEC, logger_ref, sid)
-
     route = _route_decision(total_pre + max(planned_inter, total_pre), sid, logger_ref)
     if route == "in-ram":
         try:
@@ -1270,7 +1108,6 @@ def process_single_patient(patient_dir, sid, global_block_id, global_edf_fid, hf
         sid, valid_edf_records, subj_mean, subj_std, subj_inter_stride,
         global_block_id, global_edf_fid, hf, logger_ref, total_pre, planned_inter
     )
-
 
 def _stream_combine_subjects_in_h5(hf, source_sids, target_sid, logger_ref):
     ranges = []
@@ -1433,7 +1270,8 @@ if __name__ == "__main__":
         open_mode = "a" if os.path.exists(H5_FILE) else "w"
 
         with h5py.File(H5_FILE, open_mode, libver="latest") as hf:
-            hf.attrs["pipeline_version"] = "13.0.0"
+            hf.attrs["pipeline_version"] = "14.0.0-causal-train-only-norm"
+            hf.attrs["filter_phase"] = "minimum"
             hf.attrs["interictal_sampling_mode"] = INTERICTAL_SAMPLING_MODE
             hf.attrs["interictal_window_seconds_semantics"] = "per_epoch_effective_step_weight_seconds"
             hf.attrs["window_sec"] = float(WINDOW_SEC)
@@ -1449,9 +1287,9 @@ if __name__ == "__main__":
             hf.attrs["cwt_freq_range_hz"] = np.array([CWT_MIN_FREQ_HZ, CWT_MAX_FREQ_HZ], dtype='float32')
             hf.attrs["cwt_wavelet"] = WAVELET_NAME
             hf.attrs["combined_99_sources"] = np.array([1, 21], dtype='int32')
-            hf.attrs["combined_99_norm_mode"] = "concatenated_per_subject_normalized_tensors"
+            hf.attrs["combined_99_norm_mode"] = "concatenated_raw_log10_tensors_train_only_scaled"
             hf.attrs["boundary_resolution_order"] = "seizure > postictal > preictal > interictal"
-            hf.attrs["normalization_scheme"] = "subject_interictal_zscore + per_band_cross_epoch_minmax"
+            hf.attrs["normalization_scheme"] = "causal_running_zscore + train_fold_only_percentile_scaling"
             hf.attrs["class_balance_scheme"] = "binary_search_stride + block_aware_subsampling"
             hf.attrs["routing_mode"] = "hybrid_dynamic_by_n_epochs"
             hf.attrs["max_inram_epochs"] = int(MAX_INRAM_EPOCHS)
