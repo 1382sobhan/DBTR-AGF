@@ -9243,3 +9243,224 @@ def plot_gate_evolution(
     fig.savefig(out_path, dpi=300, bbox_inches="tight")
     plt.close(fig)
     return out_path
+
+def compute_all_manuscript_bootstrap_cis(
+    *,
+    protocol_results: Optional[Dict[str, ProtocolResult]] = None,
+    subject_protocol_result: Optional[ProtocolResult] = None,
+    ablation_results: Optional[Dict[str, ProtocolResult]] = None,
+    roc_before_eval: Optional[WindowEvalResult] = None,
+    roc_after_eval: Optional[WindowEvalResult] = None,
+    n_resamples: int = 10_000,
+    seed: int = SEED_DEFAULT,
+) -> Dict[str, Any]:
+    """
+    Computes 95% nonparametric bootstrap confidence intervals for all
+    manuscript tables and figures.
+    """
+
+    if not isinstance(n_resamples, int) or isinstance(n_resamples, bool) or n_resamples < 1:
+        raise ValueError(f"n_resamples must be a positive int, got {n_resamples!r}")
+
+    if not isinstance(seed, int) or isinstance(seed, bool) or seed < 0:
+        raise ValueError(f"seed must be a non-negative int, got {seed!r}")
+
+    def _bootstrap_1d(
+        vals: Sequence[float],
+        rng_obj: np.random.Generator,
+    ) -> Dict[str, float]:
+        """
+        Percentile bootstrap (2.5th, 97.5th) for a 1-D array of finite scalars.
+        Returns {'mean', 'ci_95_low', 'ci_95_high', 'n'}.
+        """
+        arr = np.asarray(vals, dtype=np.float64).reshape(-1)
+        arr = arr[np.isfinite(arr)]
+
+        if arr.size == 0:
+            nan_v = float("nan")
+            return {"mean": nan_v, "ci_95_low": nan_v, "ci_95_high": nan_v, "n": 0}
+
+        mean_v = float(np.mean(arr))
+
+        if arr.size == 1:
+            single_v = float(arr[0])
+            return {
+                "mean": single_v,
+                "ci_95_low": single_v,
+                "ci_95_high": single_v,
+                "n": 1,
+            }
+
+        sample_idx = rng_obj.integers(
+            0, arr.size, size=(n_resamples, arr.size)
+        )
+        boot_means = np.mean(arr[sample_idx], axis=1)
+        lo_v, hi_v = np.percentile(boot_means, [2.5, 97.5])
+
+        return {
+            "mean": mean_v,
+            "ci_95_low": float(lo_v),
+            "ci_95_high": float(hi_v),
+            "n": int(arr.size),
+        }
+
+    def _summarize_protocol_dict(
+        src_dict: Dict[str, ProtocolResult],
+    ) -> Dict[str, Any]:
+        """
+        Iterates over protocol results, groups per-patient metric means into
+        buckets, and produces 95% bootstrap CIs for each metric, in both
+        HMM-OFF and HMM-ON phases.
+        """
+        summary: Dict[str, Any] = {}
+
+        for proto_key, p_res in src_dict.items():
+            if not isinstance(p_res, ProtocolResult) or not p_res.per_subject:
+                continue
+
+            entry: Dict[str, Any] = {"before_hmm": {}, "after_hmm": {}}
+
+            for phase_key, attr_name in (
+                ("before_hmm", "before_mean"),
+                ("after_hmm", "after_mean"),
+            ):
+                buckets: Dict[str, List[float]] = {}
+
+                for subj_obj in p_res.per_subject.values():
+                    metrics_map = getattr(subj_obj, attr_name, {})
+                    for m_key, m_val in metrics_map.items():
+                        val_f = float(m_val)
+                        if np.isfinite(val_f):
+                            buckets.setdefault(m_key, []).append(val_f)
+
+                for m_key in sorted(buckets.keys()):
+                    rng_local = np.random.default_rng(seed)
+                    entry[phase_key][m_key] = _bootstrap_1d(
+                        buckets[m_key], rng_local
+                    )
+
+            summary[str(proto_key)] = entry
+
+        return summary
+
+    output: Dict[str, Any] = {
+        "n_resamples": int(n_resamples),
+        "seed": int(seed),
+        "protocols": _summarize_protocol_dict(protocol_results) if protocol_results else {},
+        "per_subject_single_subject": {},
+        "ablation": _summarize_protocol_dict(ablation_results) if ablation_results else {},
+        "roc_curve": {},
+    }
+
+    if isinstance(subject_protocol_result, ProtocolResult):
+        valid_folds = [
+            f
+            for f in subject_protocol_result.fold_results
+            if f.error is None and f.after_hmm is not None
+        ]
+
+        subj_metric_lists: Dict[int, Dict[str, List[float]]] = {}
+
+        for fr in valid_folds:
+            ev_after = fr.after_hmm
+            assert ev_after is not None
+
+            for sid_key, m_dict in ev_after.per_subject.items():
+                sid_int = int(sid_key)
+                subj_metric_lists.setdefault(sid_int, {})
+
+                for m_key, m_val in m_dict.items():
+                    val_f = float(m_val)
+                    if np.isfinite(val_f):
+                        subj_metric_lists[sid_int].setdefault(m_key, []).append(val_f)
+
+        for sid_int in sorted(subj_metric_lists.keys()):
+            output["per_subject_single_subject"][sid_int] = {}
+
+            for m_key in sorted(subj_metric_lists[sid_int].keys()):
+                rng_local = np.random.default_rng(seed)
+                output["per_subject_single_subject"][sid_int][m_key] = _bootstrap_1d(
+                    subj_metric_lists[sid_int][m_key], rng_local
+                )
+
+    fpr_grid = np.linspace(0.0, 1.0, 201)
+
+    for roc_key, ev_obj in (
+        ("before_hmm", roc_before_eval),
+        ("after_hmm", roc_after_eval),
+    ):
+        if not isinstance(ev_obj, WindowEvalResult):
+            continue
+        if ev_obj.roc_fpr is None or ev_obj.roc_tpr is None:
+            continue
+
+        unique_sids = np.unique(ev_obj.subject_ids)
+        interp_tprs: List[np.ndarray] = []
+        subj_aucs: List[float] = []
+        subj_tprs_at_tau: List[float] = []
+        subj_fprs_at_tau: List[float] = []
+
+        for sid_val in unique_sids:
+            sid_int = int(sid_val)
+            mask = ev_obj.subject_ids == sid_val
+            y_sub = ev_obj.y_true[mask]
+            p_sub = ev_obj.probs[mask]
+
+            if np.unique(y_sub).size == 2:
+                fpr_s, tpr_s, _ = roc_curve(y_sub, p_sub, pos_label=1)
+
+                t_interp = np.interp(fpr_grid, fpr_s, tpr_s)
+                t_interp[0] = 0.0
+                t_interp[-1] = 1.0
+                interp_tprs.append(t_interp)
+
+                subj_aucs.append(float(auc(fpr_s, tpr_s)))
+
+                if sid_int in ev_obj.per_subject:
+                    s_map = ev_obj.per_subject[sid_int]
+
+                    if "sensitivity" in s_map and np.isfinite(float(s_map["sensitivity"])):
+                        subj_tprs_at_tau.append(float(s_map["sensitivity"]))
+
+                    if "specificity" in s_map and np.isfinite(float(s_map["specificity"])):
+                        subj_fprs_at_tau.append(
+                            1.0 - float(s_map["specificity"])
+                        )
+
+        if interp_tprs:
+            t_mat = np.asarray(interp_tprs, dtype=np.float64)
+
+      
+            rng_curve = np.random.default_rng(seed)
+            b_indices = rng_curve.integers(
+                0, t_mat.shape[0], size=(n_resamples, t_mat.shape[0])
+            )
+            boot_tprs = np.mean(t_mat[b_indices], axis=1)
+            tpr_lo, tpr_hi = np.percentile(boot_tprs, [2.5, 97.5], axis=0)
+
+           
+            rng_auc = np.random.default_rng(seed)
+            auc_res = _bootstrap_1d(subj_aucs, rng_auc)
+
+         
+            rng_tpr = np.random.default_rng(seed)
+            tpr_tau_res = _bootstrap_1d(subj_tprs_at_tau, rng_tpr)
+
+           
+            rng_fpr = np.random.default_rng(seed)
+            fpr_tau_res = _bootstrap_1d(subj_fprs_at_tau, rng_fpr)
+
+            output["roc_curve"][roc_key] = {
+                "fpr_grid": fpr_grid.tolist(),
+                "tpr_mean": np.mean(t_mat, axis=0).tolist(),
+                "tpr_ci_95_low": np.clip(tpr_lo, 0.0, 1.0).tolist(),
+                "tpr_ci_95_high": np.clip(tpr_hi, 0.0, 1.0).tolist(),
+                "auc": auc_res,
+                "operating_point_tau_0_50": {
+                    "tpr": tpr_tau_res,
+                    "fpr": fpr_tau_res,
+                },
+            }
+
+
+    return output
